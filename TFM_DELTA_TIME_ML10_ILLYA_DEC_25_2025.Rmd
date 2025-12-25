@@ -1,0 +1,539 @@
+---
+title: "TFM Código R Máster en Machine Learning"
+author: "Illya Bjazevic"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+  pdf_document:
+    toc: true
+    latex_engine: xelatex   
+    keep_tex: true
+subtitle: Beaconing Detection
+---
+
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+```
+
+
+```{r setup_bibliotecas, include=FALSE, message=FALSE, warning=FALSE}
+
+# Este chunk carga las bibliotecas necesarias para el análisis.
+# include=FALSE: El código no se muestra en el documento final.
+# message=FALSE: Suprime mensajes de carga de paquetes.
+# warning=FALSE: Suprime advertencias de carga de paquetes.
+         
+library(tidyverse)
+library(isotree)
+
+```
+
+
+```{r}
+
+# 1. Cargar las librerías
+#library(readr)
+#library(dplyr) 
+
+# 2. Definir las columnas requeridas
+columnas_requeridas <- c("id.orig_h", "id.resp_h", "ts", "id.orig_p", 
+                         "id.resp_p", "local_orig", "local_resp",  "proto", "conn_state")
+
+# 3. Cargar el CSV, seleccionando y especificando tipos
+data <- read_csv(
+  "TFM_DATA_DEC_25_2025.csv",
+  col_select = all_of(columnas_requeridas),
+  
+  # --- AQUÍ ESTÁ LA ADICIÓN ---
+  # Especifica los tipos de columna que quieres forzar.
+  # El resto se adivinarán automáticamente.
+  col_types = cols(
+    id.orig_p = col_character(),
+    id.resp_p = col_character()
+  )
+)
+
+```
+
+
+
+
+
+
+
+
+
+
+
+```{r}
+
+# Versión con dplyr
+library(dplyr)
+
+df <- data %>%
+  filter(
+    local_orig == TRUE,     # local_orig is True
+    local_resp == FALSE,    # local_resp is False
+    conn_state == "SF"      # conn_state == "SF"
+  )
+
+# Versión base R (equivalente)
+# filter_mask <- (data$local_orig == TRUE) &
+#                (data$local_resp == FALSE) &
+#                (data$conn_state == "SF")
+# df <- data[filter_mask, ]
+
+```
+
+
+
+```{r}
+
+library(dplyr)
+
+# proto
+n_distinct(df$proto)        # mismo que df["proto"].nunique()
+unique(df$proto)            # mismo que df["proto"].unique()
+table(df$proto)             # mismo que df["proto"].value_counts()
+
+# conn_state
+n_distinct(df$conn_state)   # df["conn_state"].nunique()
+unique(df$conn_state)       # df["conn_state"].unique()
+table(df$conn_state)        # df["conn_state"].value_counts()
+
+# id.resp_p
+n_distinct(df$id.resp_p)    # df["id.resp_p"].nunique()
+unique(df$id.resp_p)        # df["id.resp_p"].unique()
+table(df$id.resp_p)         # df["id.resp_p"].value_counts()
+
+```
+
+
+```{r}
+# Versión con dplyr  (id.resp_p es character, por eso uso "80")
+library(dplyr)
+
+subset <- df %>% 
+  filter(id.resp_p == "80")
+
+# Versión base R equivalente:
+# filter_mask <- df$id.resp_p == "80"
+# subset <- df[filter_mask, ]
+
+```
+
+
+
+
+```{r}
+
+summary_by_ip_pair <- function(df) {
+  # ------------------------------------------------------------------
+  # - Solo se calculan:
+  #     COUNT_CONNECTIONS, MEAN_INTERVAL, STD_INTERVAL, MEDIAN_INTERVAL
+  # ------------------------------------------------------------------
+
+  # ------------------------------
+  # Paso 1: copia y orden por IPs
+  # ------------------------------
+  tmp <- df
+
+  if (!("id.orig_h" %in% names(tmp)) ||
+      !("id.resp_h" %in% names(tmp)) ||
+      !("ts" %in% names(tmp))) {
+    stop("Se requieren las columnas 'id.orig_h', 'id.resp_h' y 'ts'.")
+  }
+
+  tmp <- tmp[order(tmp$id.orig_h, tmp$id.resp_h, tmp$ts), ]
+
+  # ---------------------------------------------
+  # Paso 2: calcular time_diff_sec por IP pair
+  # ---------------------------------------------
+  if (inherits(tmp$ts, "POSIXt")) {
+    tmp <- dplyr::group_by(tmp, id.orig_h, id.resp_h)
+    tmp <- dplyr::mutate(
+      tmp,
+      time_diff_sec = as.numeric(difftime(ts, dplyr::lag(ts), units = "secs"))
+    )
+    tmp <- dplyr::ungroup(tmp)
+  } else {
+    tmp <- dplyr::group_by(tmp, id.orig_h, id.resp_h)
+    tmp <- dplyr::mutate(
+      tmp,
+      time_diff_sec = as.numeric(ts - dplyr::lag(ts))
+    )
+    tmp <- dplyr::ungroup(tmp)
+  }
+
+  # Primer intervalo de cada par queda en 0
+  tmp$time_diff_sec[is.na(tmp$time_diff_sec)] <- 0
+
+  # ---------------------------------------------
+  # Salida vacía si no hay filas
+  # ---------------------------------------------
+  if (nrow(tmp) == 0) {
+    out_cols <- c(
+      "id.orig_h", "id.resp_h", "IP_PAIR",
+      "COUNT_CONNECTIONS",
+      "MEAN_INTERVAL", "STD_INTERVAL", "MEDIAN_INTERVAL"
+    )
+    empty <- as.data.frame(matrix(nrow = 0, ncol = length(out_cols)))
+    names(empty) <- out_cols
+    return(empty)
+  }
+
+  # ---------------------------------------------
+  # Paso 3: resumen por par de IPs
+  # ---------------------------------------------
+  summary_df <- tmp %>%
+    dplyr::group_by(id.orig_h, id.resp_h) %>%
+    dplyr::summarise(
+      COUNT_CONNECTIONS    = dplyr::n(),
+      MEAN_INTERVAL        = mean(time_diff_sec,  na.rm = TRUE),
+      STD_INTERVAL         = stats::sd(time_diff_sec,    na.rm = TRUE),
+      MEDIAN_INTERVAL      = stats::median(time_diff_sec, na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # Etiqueta de par de IPs
+  summary_df$IP_PAIR <- paste(summary_df$id.orig_h, "->", summary_df$id.resp_h)
+
+  # ---------------------------------------------
+  # Paso 4: orden de columnas y NAs -> 0
+  # ---------------------------------------------
+  summary_df <- summary_df[, c(
+    "IP_PAIR",
+    "COUNT_CONNECTIONS",
+    "MEAN_INTERVAL", "STD_INTERVAL", "MEDIAN_INTERVAL"
+  )]
+
+  numeric_cols <- c(
+    "COUNT_CONNECTIONS",
+    "MEAN_INTERVAL", "STD_INTERVAL", "MEDIAN_INTERVAL"
+  )
+
+  for (col in numeric_cols) {
+    if (col %in% names(summary_df)) {
+      summary_df[[col]][is.na(summary_df[[col]])] <- 0
+    }
+  }
+
+  return(summary_df)
+}
+
+
+
+```
+
+
+
+
+
+```{r}
+
+# Ejemplo de uso en R:
+summary_df <- summary_by_ip_pair(subset)
+
+# Mostrar las primeras filas del resultado
+print(summary_df, n = 5, width = Inf)
+
+
+```
+
+
+
+```{r}
+
+# Ordenar summary_df por COUNT_CONNECTIONS de mayor a menor
+final_df <- summary_df %>%
+  dplyr::arrange(dplyr::desc(COUNT_CONNECTIONS))
+
+# Mostrar las primeras filas del resultado
+print(final_df, n = 20, width = Inf)
+
+```
+
+
+
+
+```{r}
+
+# --- Paso 4: Detección de anomalías con Isolation Forest ---
+# Feature engineering = elegir y construir variables (features) a partir de los datos crudos.
+# Es importante porque buenas variables (features) concentran la señal, reducen el ruido
+# y permiten al modelo detectar mejor patrones y anomalías.
+# En resumen: el analista de red/ciberseguridad transforma los logs
+# en variables (features) que tienen sentido. El algoritmo (Isolation Forest, SVM, etc.)
+# es importante, pero sin buenas variables (features) incluso el mejor modelo funciona mal.
+
+# Seleccionar las variables (features) para el modelo
+features <- c(
+  "COUNT_CONNECTIONS",
+  "MEAN_INTERVAL",       "STD_INTERVAL",       "MEDIAN_INTERVAL"
+)
+
+
+#Seleccionar solo las variables (features)
+X <- final_df[ , features]
+
+#Ver las primeras filas
+glimpse(X)
+
+```
+
+
+```{r}
+# Cargar la librería para Isolation Forest en R (isotree)
+library(isotree)
+
+# Entrenar el modelo Isolation Forest con las variables (features)
+# seed hace el resultado reproducible (similar a random_state en Python).
+model <- isolation.forest(X, seed = 42)
+
+# Calcular el puntaje de anomalía con isotree:
+# ANOMALY_SCORE es un valor continuo: cuanto más alto, más anómala es la observación.
+# (A diferencia de scikit-learn, aquí no se usan -1 y 1; solo este score continuo.)
+final_df$ANOMALY_SCORE <- predict(model, X, type = "score")
+
+# Definir la "contaminación" = proporción del conjunto que asumimos que es anómalo.
+# Aquí usamos 10% de contaminación (0.10): asumimos que ~10% de las filas son anomalías.
+contamination <- 0.10
+
+# percentile = 1 - contamination → percentil 90 si contamination = 0.10
+# Es el punto a partir del cual consideramos a las observaciones como anomalías.
+percentile <- 1 - contamination
+
+# Calcular el umbral como el percentil definido por 'percentile'
+# usando TODOS los ANOMALY_SCORE del conjunto original.
+umbral <- quantile(final_df$ANOMALY_SCORE, percentile)
+
+# Filtrar las anomalías: filas cuyo ANOMALY_SCORE supera el umbral.
+anomalies <- final_df[final_df$ANOMALY_SCORE > umbral, ]
+
+# Si no hay anomalías, mostrar mensaje; si las hay, mostrar un resumen.
+if (nrow(anomalies) == 0) {
+  cat("No se detectaron anomalías con la configuración actual.\n")
+} else {
+  cat("\nResumen de las anomalías (ordenadas por ANOMALY_SCORE de mayor a menor):\n")
+  # Ordenar por ANOMALY_SCORE de mayor a menor antes de imprimir
+  anomalies_sorted <- anomalies[order(-anomalies$ANOMALY_SCORE), ]
+  # Mostrar las primeras 20 filas, ancho completo (similar al ejemplo de summary_df)
+# 11) Imprimir las primeras 20 filas con la información relevante
+  # Mover ANOMALY_SCORE a la primera posición
+  anomalies_sorted <- anomalies_sorted %>%
+    dplyr::relocate(ANOMALY_SCORE, .before = IP_PAIR)
+  print(anomalies_sorted, n = 20, width = Inf)
+  cat("\n")
+  cat("length initial dataset:\n")
+  cat(nrow(final_df), "\n")
+  cat("\n")
+  cat("length after filter:\n")
+  cat(nrow(anomalies), "\n")
+}
+```
+
+
+```{r}
+
+# ============================================================
+# K-means sobre las anomalías (2 clusters)
+# Usando: COUNT_CONNECTIONS, MEAN_INTERVAL,
+#         STD_INTERVAL, MEDIAN_INTERVAL, number_of_source_ips
+# ============================================================
+
+# 1) DataFrame de trabajo: aquí usamos solo las anomalías
+df_kmeans <- anomalies   # si quieres usar todo el dataset, cambia a final_df
+
+# 2) Variables (features) candidatas para K-means
+features_kmeans <- c(
+  "COUNT_CONNECTIONS",
+  "MEAN_INTERVAL",
+  "STD_INTERVAL",
+  "MEDIAN_INTERVAL"
+)
+
+# 3) Extraer solo esas columnas del dataframe de trabajo
+X_km <- df_kmeans[, features_kmeans]
+
+# 4) Mantener solo las filas que NO tienen NA en esas variables
+idx_complete <- which(stats::complete.cases(X_km))
+X_km_complete <- X_km[idx_complete, , drop = FALSE]
+
+# Comprobar que haya suficientes filas para k = 2
+if (length(idx_complete) < 2) {
+  stop("No hay suficientes filas completas para ejecutar K-means con k = 2.")
+}
+
+# 5) Detectar columnas con varianza 0 (todas las filas iguales)
+sd_vec <- apply(X_km_complete, 2, stats::sd, na.rm = TRUE)
+non_const_cols <- names(sd_vec)[sd_vec > 0 & !is.na(sd_vec)]
+
+# Si alguna columna es constante, la excluimos del K-means
+if (length(non_const_cols) < length(features_kmeans)) {
+  cols_constantes <- setdiff(features_kmeans, non_const_cols)
+  message("Las siguientes variables son constantes entre las anomalías ",
+          "y se excluyen del K-means (no aportan información a la distancia): ",
+          paste(cols_constantes, collapse = ", "))
+}
+
+# Comprobar que quede al menos 1 columna para el K-means
+if (length(non_const_cols) == 0) {
+  stop("Todas las variables candidatas son constantes entre las anomalías. ",
+       "No se puede ejecutar K-means.")
+}
+
+# 6) Subconjunto final de variables que sí tienen varianza
+X_for_kmeans <- X_km_complete[, non_const_cols, drop = FALSE]
+
+# 7) Estandarizar las variables (media 0, desviación estándar 1)
+X_scaled <- scale(X_for_kmeans)
+
+# 8) Ejecutar K-means con k = 2 clusters
+set.seed(42)   # para reproducibilidad
+k <- 2         # exactamente 2 clusters
+
+km_model <- kmeans(
+  x       = X_scaled,
+  centers = k,
+  nstart  = 25
+)
+
+# 8-bis) Re-etiquetar para que el CLUSTER 1 sea el de MENOR tamaño
+#        (solo tiene sentido para k = 2)
+if (k == 2) {
+  # si el cluster 1 tiene MÁS elementos que el 2, intercambiamos etiquetas
+  if (km_model$size[1] > km_model$size[2]) {
+    # re-map de etiquetas en el vector de clusters
+    km_model$cluster <- ifelse(km_model$cluster == 1L, 2L, 1L)
+    # reordenar size y centers para que la fila 1 corresponda al nuevo cluster 1
+    km_model$size    <- km_model$size[c(2, 1)]
+    km_model$centers <- km_model$centers[c(2, 1), , drop = FALSE]
+  }
+}
+
+# 9) Agregar la etiqueta de cluster al dataframe de anomalías
+df_kmeans$KMEANS_CLUSTER <- NA_integer_
+df_kmeans$KMEANS_CLUSTER[idx_complete] <- km_model$cluster
+
+# 10) Ordenar por número de cluster y, dentro de cada cluster,
+#     por ANOMALY_SCORE de mayor a menor
+df_kmeans_sorted <- df_kmeans[order(df_kmeans$KMEANS_CLUSTER,
+                                    -df_kmeans$ANOMALY_SCORE), ]
+
+# 11) Imprimir las primeras 20 filas con la información relevante
+print(
+  df_kmeans_sorted[, c("KMEANS_CLUSTER", "IP_PAIR",
+                       "ANOMALY_SCORE", 
+                       features_kmeans)],
+  n = 20,
+  width = Inf
+)
+
+cat("\nTamaño de cada cluster (número de filas por cluster):\n")
+print(km_model$size)
+
+cat("\nCentros de los clusters (en escala estandarizada, solo columnas usadas):\n")
+print(km_model$centers)
+
+
+
+```
+
+
+
+```{r}
+# ============================================================
+# Plot 3D de K-means (k = 2) usando MEAN_INTERVAL, STD_INTERVAL,
+# MEDIAN_INTERVAL y coloreando por KMEANS_CLUSTER
+# Unidades: segundos
+# ============================================================
+
+library(plotly)
+
+# 1) Filtrar filas válidas: que tengan cluster y no tengan NA en las 3 variables
+df_plot3d <- df_kmeans[
+  !is.na(df_kmeans$KMEANS_CLUSTER) &
+    !is.na(df_kmeans$MEAN_INTERVAL) &
+    !is.na(df_kmeans$STD_INTERVAL) &
+    !is.na(df_kmeans$MEDIAN_INTERVAL),
+]
+
+# 2) Asegurarnos de que el cluster sea factor (para colores discretos)
+#    y fijar el orden: 1 = rojo oscuro, 2 = azul oscuro
+df_plot3d$KMEANS_CLUSTER <- factor(df_plot3d$KMEANS_CLUSTER, levels = c(1, 2))
+
+# 3) Plot 3D interactivo
+fig_3d <- plot_ly(
+  data   = df_plot3d,
+  x      = ~MEAN_INTERVAL,
+  y      = ~STD_INTERVAL,
+  z      = ~MEDIAN_INTERVAL,
+  type   = "scatter3d",
+  mode   = "markers",
+  color  = ~KMEANS_CLUSTER,
+  colors = c("#8B0000", "#00008B"),
+  marker = list(
+    size    = 10,
+    opacity = 0.8
+  )
+) %>%
+  layout(
+    title = "K-means (k = 2) sobre anomalías en intervalos (segundos)",
+    scene = list(
+      xaxis = list(title = "MEAN"),
+      yaxis = list(title = "STD"),
+      zaxis = list(title = "MEDIAN")
+    ),
+    legend = list(title = list(text = "KMEANS_CLUSTER"))
+  )
+
+# 4) Mostrar la figura
+fig_3d
+```
+
+
+```
+
+```{r}
+
+# ============================================================
+# Plot 2D (ggplot2) solo para visualizar clusters
+# Unidades: segundos
+# X = MEAN_INTERVAL (s), Y = MEDIAN_INTERVAL (s)
+# Color por KMEANS_CLUSTER (1 = rojo oscuro, 2 = azul oscuro)
+# ============================================================
+
+library(ggplot2)
+
+df_plot2d <- df_kmeans[
+  !is.na(df_kmeans$KMEANS_CLUSTER) &
+    !is.na(df_kmeans$MEAN_INTERVAL) &
+    !is.na(df_kmeans$MEDIAN_INTERVAL),
+]
+
+df_plot2d$KMEANS_CLUSTER <- factor(df_plot2d$KMEANS_CLUSTER, levels = c(1, 2))
+
+p_2d <- ggplot(
+  df_plot2d,
+  aes(x = MEAN_INTERVAL, y = MEDIAN_INTERVAL, color = KMEANS_CLUSTER)
+) +
+  geom_point(size = 3, alpha = 0.8) +
+  scale_color_manual(values = c("1" = "#8B0000", "2" = "#00008B")) +
+  labs(
+    title = "K-means (k = 2) sobre anomalías - Plot 2D (Clusters)",
+    x = "MEAN_INTERVAL (seconds)",
+    y = "MEDIAN_INTERVAL (seconds)",
+    color = "KMEANS_CLUSTER"
+  ) +
+  theme_minimal()
+
+p_2d
+
+
+```
+
